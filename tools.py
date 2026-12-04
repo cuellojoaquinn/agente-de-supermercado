@@ -21,6 +21,8 @@ from preferencias import TipoPreferencia
 from supermercados import SUPERMERCADOS
 
 ENVASES_SOSPECHOSOS = 5     # optimizar_compra: desde cuántos envases avisa que revise el producto
+AHORRO_MINIMO = 0.10        # recomendación: ahorro (sobre la compra base) para sumar un súper
+MAX_RECOMENDADOS = 3        # recomendación: nunca más supermercados que estos, aunque ahorre más
 RESULTADOS_POR_SUPER = 20   # cuántos traemos de cada API para después ordenar nosotros
 MAX_POR_SUPER = 5           # tope de lo que devolvemos por súper (cuidado del contexto)
 ETIQUETA_UNIDAD = {"ml": "$/L", "g": "$/kg", "un": "$/un", "m": "$/m", "m2": "$/m2"}
@@ -560,6 +562,40 @@ def _por_cantidad_de_supermercados(opciones: dict[str, dict[str, dict]]) -> list
     return filas
 
 
+def _recomendar(opciones: dict[str, dict[str, dict]], max_supermercados: int | None = None) -> dict | None:
+    """Aplica en código la regla de la skill armar_carrito. La base es la compra en la menor
+    cantidad de súper que cubre todo (normalmente uno). Cada súper extra se suma solo si ahorra
+    al menos AHORRO_MINIMO del total de la base, con tope MAX_RECOMENDADOS (o el del usuario,
+    si es menor). None si no hay nada para comprar o no se puede cubrir dentro del límite."""
+    n_supers = len({s for ops in opciones.values() for s in ops})
+    planes = [(k, plan) for k in range(1, n_supers + 1) if (plan := _planificar(opciones, k))]
+    if not planes:
+        return None
+    base_k, base = planes[0]
+    if max_supermercados and max_supermercados < base_k:
+        return None
+    # si cubrir todo exige más súper que el tope, el tope cede: primero que no falte nada
+    tope = max(base_k, min(max_supermercados or MAX_RECOMENDADOS, MAX_RECOMENDADOS))
+    k_elegido, elegido = base_k, base
+    for k, plan in planes[1:]:
+        if k > tope:
+            break
+        # saltar de a dos súper tiene que ahorrar el doble
+        minimo = AHORRO_MINIMO * base["total"] * (k - k_elegido)
+        if elegido["total"] - plan["total"] >= minimo - 0.005:
+            k_elegido, elegido = k, plan
+    return {"total": elegido["total"], "supermercados": elegido["supermercados"],
+            "base": {"total": base["total"], "supermercados": base["supermercados"]},
+            "ahorro_sobre_base": _r(base["total"] - elegido["total"]),
+            "detalle": _detalle(elegido)}
+
+
+def _detalle(plan: dict) -> list[dict]:
+    return [{"busqueda": b, "supermercado": o["supermercado"], "nombre": o["nombre"],
+             "envases": o["envases"], "subtotal": _r(o["subtotal"])}
+            for b, o in plan["elegidas"].items()]
+
+
 @tool(parse_docstring=True)
 @_sin_romper
 def optimizar_compra(items: list[ItemCompra], supermercados: list[str] | None = None,
@@ -578,10 +614,11 @@ def optimizar_compra(items: list[ItemCompra], supermercados: list[str] | None = 
     "sabor asado" para "asado"), descartalo con descartar_productos y volvé a llamar a
     optimizar_compra. No informes un total que incluya productos que no corresponden.
 
-    La compra mixta puede repartir la compra en muchos supermercados por poco ahorro:
-    `por_cantidad_de_supermercados` dice cuánto sale yendo a 1, 2, 3... súper; usalo para
-    recomendar si conviene ir a uno más. Si el usuario pone un límite ("máximo 2 súper"),
-    pasalo en max_supermercados.
+    `recomendada` es la compra que tenés que recomendar: ya aplica la regla de cuántos
+    supermercados conviene visitar y trae el detalle completo. Presentala tal cual, sin
+    cambiar los supermercados ni rearmar el detalle. `por_cantidad_de_supermercados` solo
+    sirve para contar cuánto cambia el total con más o menos súper: no tiene detalle. Si el
+    usuario pone un límite ("máximo 2 súper"), pasalo en max_supermercados.
 
     Args:
         items: productos a comprar, cada uno con busqueda, cantidad y unidad.
@@ -656,6 +693,10 @@ def optimizar_compra(items: list[ItemCompra], supermercados: list[str] | None = 
         }
     # reorganizado por pedido para el planificador: {busqueda: {súper: opción}}
     opciones = {b: {s: ops[b] for s, ops in por_super.items() if b in ops} for b in pedidos}
+    if recomendada := _recomendar(opciones, max_supermercados):
+        # lo que no se encontró también va en el detalle, para que no desaparezca sin aviso
+        recomendada["detalle"] += [{"busqueda": b, "sin_opciones": True} for b in pedidos if not opciones[b]]
+        respuesta["recomendada"] = recomendada
     if len({d["supermercado"] for d in mixta if "supermercado" in d}) > 1:
         respuesta["por_cantidad_de_supermercados"] = _por_cantidad_de_supermercados(opciones)
     if max_supermercados and (plan := _planificar(opciones, max_supermercados)):
@@ -663,15 +704,15 @@ def optimizar_compra(items: list[ItemCompra], supermercados: list[str] | None = 
             "max_supermercados": max_supermercados, "total": plan["total"],
             "supermercados": plan["supermercados"],
             "diferencia_con_compra_mixta": _r(plan["total"] - total_mixta),
-            "detalle": [{"busqueda": b, "supermercado": o["supermercado"], "nombre": o["nombre"],
-                         "envases": o["envases"], "subtotal": _r(o["subtotal"])}
-                        for b, o in plan["elegidas"].items()],
+            "detalle": _detalle(plan),
         }
     # muchos envases chicos para cubrir lo pedido suele ser un producto que no corresponde
     # (real: "asado 2 kg" -> 8 mayonesas "Sabor Asado" de 250 g, porque el nombre dice "asado")
+    elegidos = {(d["busqueda"], d["nombre"]): d
+                for d in mixta + respuesta.get("recomendada", {}).get("detalle", []) if "nombre" in d}
     sospechosos = [{"busqueda": d["busqueda"], "nombre": d["nombre"], "categoria": d.get("categoria"),
                     "envases": d["envases"]}
-                   for d in mixta if d.get("envases", 0) >= ENVASES_SOSPECHOSOS]
+                   for d in elegidos.values() if d["envases"] >= ENVASES_SOSPECHOSOS]
     if sospechosos:
         respuesta["revisar"] = sospechosos
         respuesta["aviso"] = ("Estos productos necesitan muchos envases: revisá nombre y categoría. Si no "
@@ -826,9 +867,10 @@ def optimizar_carrito(max_supermercados: int | None = None, runtime: ToolRuntime
 # ---------------------------------------------------------------- generar_plan_compra
 
 PLANES_DIR = Path(__file__).parent / "planes"
-_OPCIONES_PLAN = {"mixta": "compra_mixta", "un_solo_super": "mejor_un_solo_super",
-                  "con_max_supermercados": "mejor_con_max_supermercados"}
-_TITULO_OPCION = {"mixta": "Compra mixta (cada producto donde está más barato)",
+_OPCIONES_PLAN = {"recomendada": "recomendada", "mixta": "compra_mixta",
+                  "un_solo_super": "mejor_un_solo_super", "con_max_supermercados": "mejor_con_max_supermercados"}
+_TITULO_OPCION = {"recomendada": "Compra recomendada",
+                  "mixta": "Compra mixta (cada producto donde está más barato)",
                   "un_solo_super": "Todo en un solo supermercado",
                   "con_max_supermercados": "Con máximo {n} supermercados"}
 
@@ -921,7 +963,8 @@ def _renderizar_plan(titulo: str, opcion: str, resultado: dict, items: list[Item
 
 @tool(parse_docstring=True)
 def generar_plan_compra(titulo: str, items: list[ItemCompra] | None = None,
-                        opcion: Literal["mixta", "un_solo_super", "con_max_supermercados", "carrito"] = "mixta",
+                        opcion: Literal["recomendada", "mixta", "un_solo_super", "con_max_supermercados",
+                                        "carrito"] = "recomendada",
                         supermercados: list[str] | None = None, max_supermercados: int | None = None,
                         notas: str | None = None, runtime: ToolRuntime[Contexto] = None) -> dict:
     """Genera el plan de compra final como archivo markdown descargable: qué comprar en
@@ -942,7 +985,8 @@ def generar_plan_compra(titulo: str, items: list[ItemCompra] | None = None,
         titulo: título del plan, ej: "Asado para 5 personas".
         items: los mismos productos que en optimizar_compra (busqueda, cantidad, unidad).
             No hace falta con opcion="carrito".
-        opcion: "mixta" (cada producto donde está más barato), "un_solo_super",
+        opcion: "recomendada" (la que devolvió optimizar_compra; usala salvo que el usuario
+            elija otra), "mixta" (cada producto donde está más barato), "un_solo_super",
             "con_max_supermercados" (requiere max_supermercados) o "carrito" (lo que
             el usuario puso en el carrito).
         supermercados: opcional, los mismos que en optimizar_compra.
