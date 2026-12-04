@@ -101,6 +101,8 @@ def resumir_resultado(nombre: str, contenido) -> str:
 
     if nombre == "optimizar_compra":
         partes = []
+        if recomendada := datos.get("recomendada"):
+            partes.append(f"recomendada {_pesos(recomendada['total'])} ({', '.join(recomendada['supermercados'])})")
         if mixta := datos.get("compra_mixta"):
             lugares = sorted({d["supermercado"] for d in mixta["detalle"] if "supermercado" in d})
             partes.append(f"compra mixta {_pesos(mixta['total'])} ({', '.join(lugares)})")
